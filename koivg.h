@@ -2124,6 +2124,13 @@ KVG_EXPORT kvg_result kvg_add_font_as(const void * ttf, kvg_size ttf_len, const 
 KVG_EXPORT kvg_result kvg_set_default_font_family(const char * name);
 KVG_EXPORT scripz_api * kvg_get_text_builder(void);
 KVG_EXPORT kvg_result kvg_draw_text(const scripz_text * text, float x, float y, kvg_anchor anchor, scripz_align align);
+// Text styled by the app: kvg_draw_text_with calls style for each segment's
+// glyphs (part 0) and each underline (1) or strikethrough (2), with its
+// span's tag, in a scope of its own: it sets the scope's brushes
+// (kvg_set_fill_*, kvg_set_stroke*: any paint, shadings too) and may move
+// them down by *dy (a baseline shift; up negative); false: not drawn.
+typedef kvg_bool kvg_text_style_fn(void * user, kvg_u32 tag, kvg_u32 part, float * dy);
+KVG_EXPORT kvg_result kvg_draw_text_with(const scripz_text * text, float x, float y, kvg_anchor anchor, scripz_align align, kvg_text_style_fn * style, void * user);
 
 // Text styles keep their gradients' ramps pinned in the gradient cache.
 KVG_EXPORT kvg_result kvg_create_text_style(const kvg_text_style * style, kvg_u32 * out_id);
@@ -4707,6 +4714,9 @@ struct kvg_api
     scripz_fonts * fonts;
     scripz_api * text_builder;
     scripz_display_iter * display_iter;
+    // (kvg_draw_text_with's, while it draws)
+    kvg_text_style_fn * text_style;
+    void * text_style_user;
     kvg__glyph_cache_map glyphs;
     // bumped whenever a mask atlas allocation goes: glyphs' resolved masks
     // (kvg__glyph_entry) from before are stale
@@ -23404,8 +23414,11 @@ static kvg_result kvg__text_decoration_flush(kvg_api * const api, kvg__text_deco
     d->active = kvg_false;
     if (!(d->x1 > d->x0) || !(d->size > 0.0f)) return kvg_ok;
     KVG_TRY(kvg_push_scope());
-    kvg__text_part_scope(kvg__api_get_current_scope(), kvg__text_style_brushes(api, d->tag), part);
-    const kvg_result drawn = kvg__api_rect(api, d->x0, d->y, d->x1 - d->x0, d->size, kvg_false);
+    float dy = 0.0f;
+    kvg_bool shown = kvg_true;
+    if (api->text_style != KVG_NULL) shown = api->text_style(api->text_style_user, d->tag, part, &dy);
+    else kvg__text_part_scope(kvg__api_get_current_scope(), kvg__text_style_brushes(api, d->tag), part);
+    const kvg_result drawn = shown ? kvg__api_rect(api, d->x0, d->y + dy, d->x1 - d->x0, d->size, kvg_false) : kvg_ok;
     KVG_TRY(kvg_pop_scope());
     return drawn;
 }
@@ -23449,6 +23462,8 @@ static kvg_result kvg__text_segment_decorations(
     );
 }
 
+static kvg_result kvg__draw_text(kvg_api * api, const scripz_text * text, float at_x, float at_y, kvg_anchor anchor, scripz_align align);
+
 KVG_EXPORT kvg_result kvg_draw_text(
     const scripz_text * const text,
     const float at_x, const float at_y,
@@ -23457,6 +23472,38 @@ KVG_EXPORT kvg_result kvg_draw_text(
 )
 {
     kvg_api * const api = kvg_get_api();
+    KVG_GUARD(api);
+    return kvg__draw_text(api, text, at_x, at_y, anchor, align);
+}
+
+KVG_EXPORT kvg_result kvg_draw_text_with(
+    const scripz_text * const text,
+    const float at_x, const float at_y,
+    const kvg_anchor anchor,
+    const scripz_align align,
+    kvg_text_style_fn * const style,
+    void * const user
+)
+{
+    kvg_api * const api = kvg_get_api();
+    KVG_GUARD(api);
+    KVG_ENSURE_GUARD(api, kvg_error, style != KVG_NULL);
+    api->text_style = style;
+    api->text_style_user = user;
+    const kvg_result r = kvg__draw_text(api, text, at_x, at_y, anchor, align);
+    api->text_style = KVG_NULL;
+    api->text_style_user = KVG_NULL;
+    return r;
+}
+
+static kvg_result kvg__draw_text(
+    kvg_api * const api,
+    const scripz_text * const text,
+    const float at_x, const float at_y,
+    const kvg_anchor anchor,
+    const scripz_align align
+)
+{
     KVG_GUARD(api);
     KVG_ASSERT(kvg__api_get_state() == kvg__api_state_frame);
     KVG_ENSURE_GUARD(api, kvg_error, text != KVG_NULL && anchor <= kvg_anchor_bottom_right);
@@ -23473,8 +23520,8 @@ KVG_EXPORT kvg_result kvg_draw_text(
     scripz_display_line line = {0};
     scripz_display_segment segment = { .id = (scripz_u32)-1 };
     kvg__text_font font = {0};
-    float pen_x = 0.0f;
-    kvg_bool scoped = kvg_false;
+    float pen_x = 0.0f, dy = 0.0f;
+    kvg_bool scoped = kvg_false, shown = kvg_true;
     scripz_display display;
     while (scripz_display_iter_next(api->display_iter, &display))
     {
@@ -23510,7 +23557,10 @@ KVG_EXPORT kvg_result kvg_draw_text(
                 if (scoped) KVG_TRY(kvg_pop_scope());
                 KVG_TRY(kvg_push_scope());
                 scoped = kvg_true;
-                kvg__text_part_scope(kvg__api_get_current_scope(), kvg__text_style_brushes(api, segment.tag), 0u);
+                dy = 0.0f;
+                shown = kvg_true;
+                if (api->text_style != KVG_NULL) shown = api->text_style(api->text_style_user, segment.tag, 0u, &dy);
+                else kvg__text_part_scope(kvg__api_get_current_scope(), kvg__text_style_brushes(api, segment.tag), 0u);
                 kvg__text_masks_prepare(api, &font, segment.scale);
                 kvg__text_winds_prepare(api, &font);
                 // (most fonts: no strikes, off the grid)
@@ -23520,10 +23570,11 @@ KVG_EXPORT kvg_result kvg_draw_text(
             case scripz_display_kind_glyph:
             {
                 const scripz_display_glyph glyph = display.data.glyph;
-                // (a bitmap font's, or a pixel font's on its grid: out of the way)
-                if (font.bitmaps.ok) KVG_TRY_GUARD(api, kvg__text_bitmap_glyph(api, &font, glyph.id, x + glyph.x + glyph.offset_x, y + glyph.y + glyph.offset_y));
-                else KVG_TRY_GUARD(api, kvg__text_glyph(api, &font, glyph.id, segment.scale, x + glyph.x + glyph.offset_x, y + glyph.y + glyph.offset_y));
                 pen_x = x + glyph.x + glyph.advance_x;
+                if (!shown) break;
+                // (a bitmap font's, or a pixel font's on its grid: out of the way)
+                if (font.bitmaps.ok) KVG_TRY_GUARD(api, kvg__text_bitmap_glyph(api, &font, glyph.id, x + glyph.x + glyph.offset_x, y + dy + glyph.y + glyph.offset_y));
+                else KVG_TRY_GUARD(api, kvg__text_glyph(api, &font, glyph.id, segment.scale, x + glyph.x + glyph.offset_x, y + dy + glyph.y + glyph.offset_y));
             } break;
             default: break;
         }

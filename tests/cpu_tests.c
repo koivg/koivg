@@ -1786,6 +1786,87 @@ static void text_scene(const kvg_u32 frame)
     free(text_buffer);
 }
 
+// kvg_draw_text_with: each span's brushes the app's (tag 1 red, its
+// underline blue; tag 2 green, shifted down 30; tag 3 not drawn), its tags
+// seen for glyphs and decorations alike
+static kvg_u32 text_with_calls[4][3];
+
+static kvg_bool text_with_style(void * const user, const kvg_u32 tag, const kvg_u32 part, float * const dy)
+{
+    (void)user;
+    if (tag < 4u && part < 3u) text_with_calls[tag][part]++;
+    if (tag == 3u) return kvg_false;
+    ok(kvg_set_fill(kvg_fill_non_zero));
+    if (tag == 1u) ok(kvg_set_fill_color((kvg_color){ .c = { part == 1u ? 0.0f : 1.0f, 0.0f, part == 1u ? 1.0f : 0.0f, 1.0f } }));
+    if (tag == 2u) ok(kvg_set_fill_color((kvg_color){ .c = { 0.0f, 1.0f, 0.0f, 1.0f } })), *dy = 30.0f;
+    return kvg_true;
+}
+
+void test_cpu_text_with(void)
+{
+    kvg_set_api(cpu_api.api);
+    kvg_size len;
+    void * const ttf = read_asset("fonts/IBM_Plex_Mono/IBMPlexMono-Regular.ttf", &len);
+    if (kvg_set_default_font_family("IBM Plex Mono") != kvg_ok)
+    {
+        kvg_get_api()->last_error = kvg_ok;
+        ok(kvg_add_font(ttf, len));
+        ok(kvg_set_default_font_family("IBM Plex Mono"));
+    }
+    free(ttf);
+    scripz_size required = 0;
+    scripz_text * text = KVG_NULL;
+    TEST_ASSERT_EQUAL(scripz_alloc, scripz_text_init(&text, 64 * 1024, 0, KVG_NULL, &required));
+    void * const buffer = malloc(required);
+    TEST_ASSERT_EQUAL(scripz_ok, scripz_text_init(&text, 64 * 1024, required, buffer, &required));
+    scripz_api * const sz = kvg_get_text_builder();
+    TEST_ASSERT_EQUAL(scripz_ok, scripz_begin(sz, text));
+    TEST_ASSERT_EQUAL(scripz_ok, scripz_set_size(sz, 40.0f));
+    TEST_ASSERT_EQUAL(scripz_ok, scripz_set_tag(sz, 1u));
+    TEST_ASSERT_EQUAL(scripz_ok, scripz_set_underline(sz, scripz_true));
+    TEST_ASSERT_EQUAL(scripz_ok, scripz_write(sz, "HH"));
+    TEST_ASSERT_EQUAL(scripz_ok, scripz_set_underline(sz, scripz_false));
+    TEST_ASSERT_EQUAL(scripz_ok, scripz_set_tag(sz, 2u));
+    TEST_ASSERT_EQUAL(scripz_ok, scripz_write(sz, "HH"));
+    TEST_ASSERT_EQUAL(scripz_ok, scripz_set_tag(sz, 3u));
+    TEST_ASSERT_EQUAL(scripz_ok, scripz_write(sz, "HH"));
+    TEST_ASSERT_EQUAL(scripz_ok, scripz_end(sz));
+    TEST_ASSERT_EQUAL(scripz_ok, scripz_text_flow(text, 0.0f));
+    memset(text_with_calls, 0, sizeof(text_with_calls));
+    ok(kvg_clear((kvg_color){ .c = { 0.0f, 0.0f, 0.0f, 1.0f } }));
+    ok(kvg_begin_frame());
+    ok(kvg_set_stroke(&(kvg_stroke){ 0 }));
+    ok(kvg_draw_text_with(text, 10.0f, 10.0f, kvg_anchor_top_left, scripz_align_left, text_with_style, KVG_NULL));
+    ok(kvg_end_frame());
+    TEST_ASSERT_TRUE(text_with_calls[1][0] >= 1u && text_with_calls[1][1] == 1u && text_with_calls[2][0] >= 1u && text_with_calls[3][0] >= 1u);
+    TEST_ASSERT_EQUAL_UINT32(0u, text_with_calls[2][1]);
+    // (where each color is: red and blue in the first two cells, green in
+    // the next two lower down, nothing in the last two)
+    const float * const px = cpu_pixels();
+    const float cell = 24.0f; // (Plex Mono: 0.6 em)
+    kvg_u32 red = 0, blue = 0, green = 0, other = 0, red_bottom = 0, green_top = 1000, green_bottom = 0;
+    for (kvg_u32 y = 0; y < 160u; y++)
+    {
+        for (kvg_u32 x = 0; x < 300u; x++)
+        {
+            const float * const c = pixel_at(px, x, y);
+            if (c[0] > 0.9f) { red++; red_bottom = y > red_bottom ? y : red_bottom; TEST_ASSERT_TRUE(x < 10u + 2.0f * cell + 2u); }
+            else if (c[2] > 0.9f) blue++;
+            else if (c[1] > 0.9f)
+            {
+                green++;
+                green_top = y < green_top ? y : green_top, green_bottom = y > green_bottom ? y : green_bottom;
+                TEST_ASSERT_TRUE(x >= 10u + 2.0f * cell - 2u && x < 10u + 4.0f * cell + 2u);
+            }
+            else if (c[0] + c[1] + c[2] > 0.1f && x > 10u + 4.0f * cell + 2u) other++;
+        }
+    }
+    TEST_ASSERT_TRUE(red > 50u && blue > 20u && green > 50u);
+    TEST_ASSERT_EQUAL_UINT32(0u, other);
+    TEST_ASSERT_TRUE(green_bottom >= red_bottom + 20u);
+    free(buffer);
+}
+
 // pixel fonts on scripz's pixel grid: MxPlus's strikes and 5by7 in pixel
 // mode at 1x to 3x, and under a 2x transform
 static void pixel_text_scene(const kvg_u32 frame)
@@ -4192,6 +4273,7 @@ int main(void)
     RUN_TEST(test_cpu_color_glyph_scenes);
     RUN_TEST(test_cpu_color_scenes_maintained);
     RUN_TEST(test_cpu_text);
+    RUN_TEST(test_cpu_text_with);
     RUN_TEST(test_cpu_pixel_text);
     RUN_TEST(test_cpu_image_pieces);
     RUN_TEST(test_cpu_filters);
