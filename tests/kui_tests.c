@@ -2495,6 +2495,30 @@ static void test_select(void)
     update(NULL);
 }
 
+// a select's options over what comes after it (its picker a layer of its
+// own): a click on one chooses it, not what's under
+static void test_select_over_siblings(void)
+{
+    TEST_ASSERT_EQUAL_UINT32(kui_ok, kui_add_rules(ui, "select { width: 100px; height: 20px; } option { height: 20px; } .after { width: 200px; height: 100px; }"));
+    const kui_el col = add(kui_root(ui), "box", NULL);
+    TEST_ASSERT_EQUAL_UINT32(kui_ok, kui_set_style(ui, col, "flex-direction: column;"));
+    const kui_el select = add(col, "select", NULL);
+    option_of(select, "Apple", "a");
+    option_of(select, "Banana", "b");
+    const kui_el c = option_of(select, "Cherry", "c");
+    const kui_el after = add(col, "box", "after");
+    update(NULL);
+    click_at(50.0f, 10.0f);
+    TEST_ASSERT_TRUE((kui__get(ui, select)->state & KUI__OPEN) != 0u);
+    const layz_bounds cb = kui_bounds(ui, c), ab = kui_bounds(ui, after);
+    const float x = 0.5f * (cb.min.x + cb.max.x), y = 0.5f * (cb.min.y + cb.max.y);
+    TEST_ASSERT_TRUE(y > ab.min.y && y < ab.max.y);
+    TEST_ASSERT_EQUAL_UINT32(c, kui_hit(ui, x, y));
+    click_at(x, y);
+    TEST_ASSERT_TRUE(kui_changed(ui, select));
+    TEST_ASSERT_EQUAL_STRING("c", kui_get_value(ui, select));
+}
+
 static void test_select_scrolls(void)
 {
     // a menu taller than its max-height scrolls: to its option as it opens
@@ -2641,6 +2665,84 @@ static void draw_frame(kvg_api * const api)
     TEST_ASSERT_EQUAL_UINT32(kui_ok, kui_draw(ui));
     TEST_ASSERT_EQUAL_UINT32(kvg_ok, api->last_error);
     TEST_ASSERT_EQUAL_UINT32(kvg_ok, kvg_end_frame());
+}
+
+// kui_compose's text (an input method's): in order with the keys, over
+// what's composed so far (however long it takes), committed as one undo
+// step; its keys no shortcuts', none kuijs's; a press or a key ends it; the
+// caret's rect where it starts
+static layz_key compose_key(const char * const text, const kvg_u32 caret, const kvg_bool commit)
+{
+    layz_key k;
+    TEST_ASSERT_TRUE(kui_compose(ui, text, caret, commit, &k));
+    return k;
+}
+
+static void test_input_compose(void)
+{
+    kvg_api * const api = start_shaping();
+    const kui_el el = make_input();
+    TEST_ASSERT_TRUE(kui_text_focused(ui));
+    const layz_key undo[] = { key_of(KUI_KEY_Z, KUI_MOD_SUPER) };
+    kvg_u32 anchor, caret;
+    type_text("ab");
+    layz_bounds start;
+    TEST_ASSERT_TRUE(kui_caret_rect(ui, &start));
+    TEST_ASSERT_TRUE(start.max.y > start.min.y);
+    const layz_key k1[] = { compose_key("k", 1, kvg_false) };
+    type_keys(k1, 1);
+    TEST_ASSERT_EQUAL_STRING("abk", kui_get_value(ui, el));
+    TEST_ASSERT_TRUE(kui_composing(ui));
+    TEST_ASSERT_EQUAL_UINT32(0u, ui->keyed_n);
+    TEST_ASSERT_EQUAL_UINT32(0u, ui->composes_n);
+    // (its rect where it starts: after "ab", as the caret was)
+    layz_bounds r;
+    TEST_ASSERT_TRUE(kui_caret_rect(ui, &r));
+    TEST_ASSERT_EQUAL_FLOAT(start.min.x, r.min.x);
+    draw_frame(api);
+    // (a pause (no new undo group), then the caret in it)
+    for (int i = 0; i < 90; i++) update(NULL);
+    const layz_key k2[] = { compose_key("\xe3\x81\x8bn", 1, kvg_false) };
+    type_keys(k2, 1);
+    TEST_ASSERT_EQUAL_STRING("ab\xe3\x81\x8bn", kui_get_value(ui, el));
+    kui_selection(ui, el, &anchor, &caret);
+    TEST_ASSERT_EQUAL_UINT32(3u, caret);
+    // committed, then typed in the same update: in order
+    const layz_key k3[] = { compose_key("\xe3\x81\x8b\xe3\x82\x93", 0, kvg_true), char_of('!') };
+    type_keys(k3, 2);
+    TEST_ASSERT_EQUAL_STRING("ab\xe3\x81\x8b\xe3\x82\x93!", kui_get_value(ui, el));
+    TEST_ASSERT_FALSE(kui_composing(ui));
+    kui_selection(ui, el, &anchor, &caret);
+    TEST_ASSERT_EQUAL_UINT32(5u, caret);
+    type_keys(undo, 1);
+    TEST_ASSERT_EQUAL_STRING("ab\xe3\x81\x8b\xe3\x82\x93", kui_get_value(ui, el));
+    type_keys(undo, 1);
+    TEST_ASSERT_EQUAL_STRING("ab", kui_get_value(ui, el));
+    // a key while composing: it's ended where it is, the key typed after it
+    const layz_key k4[] = { compose_key("x", 1, kvg_false), key_of(KUI_KEY_LEFT, 0), char_of('y') };
+    type_keys(k4, 3);
+    TEST_ASSERT_FALSE(kui_composing(ui));
+    TEST_ASSERT_EQUAL_STRING("abyx", kui_get_value(ui, el));
+    // committed "": taken out
+    const layz_key k5[] = { compose_key("zz", 2, kvg_false) };
+    type_keys(k5, 1);
+    TEST_ASSERT_EQUAL_STRING("abyzzx", kui_get_value(ui, el));
+    const layz_key k6[] = { compose_key("", 0, kvg_true) };
+    type_keys(k6, 1);
+    TEST_ASSERT_EQUAL_STRING("abyx", kui_get_value(ui, el));
+    // (eight an update, at most)
+    layz_key many[9];
+    for (int i = 0; i < 8; i++) many[i] = compose_key("q", 1, kvg_false);
+    TEST_ASSERT_FALSE(kui_compose(ui, "q", 1, kvg_false, &many[8]));
+    type_keys(many, 8);
+    TEST_ASSERT_EQUAL_STRING("abyqx", kui_get_value(ui, el));
+    // the focus gone: none focused, none composing
+    kui_focus(ui, 0);
+    update(NULL);
+    TEST_ASSERT_FALSE(kui_text_focused(ui));
+    TEST_ASSERT_FALSE(kui_composing(ui));
+    TEST_ASSERT_FALSE(kui_caret_rect(ui, &r));
+    stop_shaping(api);
 }
 
 // a channel of the CPU target's pixel (x, y)
@@ -3820,6 +3922,7 @@ int main(void)
     RUN_TEST(test_fmt_and_headless_text);
     RUN_TEST(test_input_typing);
     RUN_TEST(test_input_undo);
+    RUN_TEST(test_input_compose);
     RUN_TEST(test_pressed);
     RUN_TEST(test_input_graphemes_and_words);
     RUN_TEST(test_rich_text);
@@ -3833,6 +3936,7 @@ int main(void)
     RUN_TEST(test_input_value_and_immediate);
     RUN_TEST(test_backdrop_filter);
     RUN_TEST(test_select);
+    RUN_TEST(test_select_over_siblings);
     RUN_TEST(test_select_immediate);
     RUN_TEST(test_select_scrolls);
     RUN_TEST(test_painter);

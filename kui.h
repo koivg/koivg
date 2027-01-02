@@ -355,6 +355,8 @@ typedef enum kui_colors_enum
 #define KUI_KEY_X 88u
 #define KUI_KEY_Y 89u
 #define KUI_KEY_Z 90u
+// (kui_compose's keys: no key's code)
+#define KUI_KEY_COMPOSE 0x10000u
 #define KUI_MOD_SHIFT 1u
 #define KUI_MOD_CONTROL 2u
 #define KUI_MOD_ALT 4u
@@ -572,6 +574,23 @@ KUI_EXPORT kvg_bool kui_changed(const kui * ui, kui_el el);
 KUI_EXPORT kvg_bool kui_submitted(const kui * ui, kui_el el);
 // the focus moved to el (0: none), at the next update
 KUI_EXPORT void kui_focus(kui * ui, kui_el el);
+// whether the focus is in an input or textarea (its keys its own)
+KUI_EXPORT kvg_bool kui_text_focused(const kui * ui);
+// Text being composed, an input method's (marked text: a dead key's accent,
+// the kana before they're kanji): out the key that puts it (at most 8 an
+// update; false: no more) in the focused input or textarea, where it comes
+// in the keys given kui_update (in order with them). There it replaces
+// what's composed so far (or the selection, starting), underlined, the
+// caret at caret (codepoints into it); with commit, it's the text typed,
+// composing over (an undo step with all of it; "" takes it out). A press
+// in it, the focus leaving it or its text set end it as it is.
+KUI_EXPORT kvg_bool kui_compose(kui * ui, const char * text, kvg_u32 caret, kvg_bool commit, layz_key * out);
+// whether the focused input has text being composed
+KUI_EXPORT kvg_bool kui_composing(const kui * ui);
+// the focused input's caret (where its composition starts, while there is
+// one), as the area given kui_update has it, its line's height: an input
+// method's candidates put under it; false: no input focused
+KUI_EXPORT kvg_bool kui_caret_rect(kui * ui, layz_bounds * out);
 KUI_EXPORT kui_result kui_set_disabled(kui * ui, kui_el el, kvg_bool disabled);
 // dragged by the pointer (kui_dragged; :active while it is)
 KUI_EXPORT kui_result kui_set_draggable(kui * ui, kui_el el, kvg_bool draggable);
@@ -1110,6 +1129,9 @@ typedef struct kui__element
     // lines, the caret's blink, and the updates it was changed and
     // submitted in
     kvg_u32 caret, anchor;
+    // (kui_compose's text in it: from, codepoints)
+    kvg_u32 compose_from, compose_n;
+    kvg_bool composing;
     float scroll_x, scroll_y;
     char * placeholder;
     scripz_text * placeholder_shaped;
@@ -1372,6 +1394,11 @@ struct kui
     // (no app's), and a focus asked for (at the next update)
     scripz_display_iter * display_iter;
     char * clipboard;
+    // (kui_compose's texts, for their keys in the next update)
+    char * composes[8];
+    kvg_u32 compose_carets[8];
+    kvg_bool compose_commits[8];
+    kvg_u32 composes_n;
     kui_el focus_request;
     kvg_bool focus_requested;
     // the text selected (user-select: text), from its anchor (a text, a
@@ -4798,6 +4825,8 @@ static void kui__release(kui * const ui, kui__element * const e)
     if (e->shaped != NULL) scripz_text_deinit_alloc(e->shaped, &ui->allocator);
 }
 
+static void kui__composes_clear(kui * ui);
+
 KUI_EXPORT void kui_deinit(kui * const ui)
 {
     if (ui == NULL) return;
@@ -4848,6 +4877,7 @@ KUI_EXPORT void kui_deinit(kui * const ui)
     }
     if (ui->animz != NULL) animz_api_deinit_alloc(ui->animz, &ui->allocator);
     if (ui->display_iter != NULL) scripz_display_iter_deinit_alloc(ui->display_iter, &ui->allocator);
+    kui__composes_clear(ui);
     kui__free(ui, ui->clipboard);
     if (ui->ropes != NULL) ropez_pool_deinit_alloc(ui->ropes, &ui->allocator);
     kui__free(ui, ui->placed.carets);
@@ -5100,6 +5130,7 @@ KUI_EXPORT kui_result kui_set_text(kui * const ui, const kui_el el, const char *
     if (text != NULL && e->text != NULL && kui__strcmp(text, e->text) == 0) return kui_ok;
     // (an input's value set (not edited): its history gone, as a page's)
     kui__history_free(ui, e);
+    e->composing = kvg_false;
     kui__free(ui, e->text);
     e->text = text != NULL ? kui__strndup(ui, text, KVG_STRLEN(text)) : NULL;
     if (text != NULL && e->text == NULL) return kui_alloc;
@@ -7670,6 +7701,8 @@ typedef struct kui__history
 #define KUI__EDIT_OWN 0u
 #define KUI__EDIT_TYPE 1u
 #define KUI__EDIT_DELETE 2u
+// (a composition's: joined however long it takes)
+#define KUI__EDIT_COMPOSE 3u
 
 static void kui__history_free(kui * const ui, kui__element * const e)
 {
@@ -7769,7 +7802,7 @@ static void kui__input_replace(kui * const ui, kui__element * const e, kvg_u32 f
         // (its group: the last one's, joined, or a new one; undone groups
         // redo could bring back dropped)
         const kvg_bool space = added > 0u && (ins[0] == ' ' || ins[0] == '\n');
-        const kvg_bool joins = kind != KUI__EDIT_OWN && h->open != 0u && h->kind == kind && ui->clock - h->time < 1.0 &&
+        const kvg_bool joins = kind != KUI__EDIT_OWN && h->open != 0u && h->kind == kind && (ui->clock - h->time < 1.0 || kind == KUI__EDIT_COMPOSE) &&
             (kind == KUI__EDIT_TYPE ? a == h->at && (space || !h->space) : b == h->at || a == h->at);
         h->dropped_n = h->undone_n;
         if (!joins)
@@ -7884,6 +7917,26 @@ static kvg_u32 kui__line_end(const kui__element * const e, const kvg_u32 line)
     return end;
 }
 
+// kui_compose's text i in an input: over what's composed (or the selection
+// [lo, hi)), the caret in it; committed, composing over, its undo group closed
+static void kui__input_compose(kui * const ui, kui__element * const e, const kvg_u32 i, const kvg_u32 lo, const kvg_u32 hi, const kvg_u32 n)
+{
+    if (i >= ui->composes_n) return;
+    const char * const text = ui->composes[i];
+    const kvg_bool over = e->composing && e->compose_from + e->compose_n <= n;
+    const kvg_u32 from = over ? e->compose_from : lo, to = over ? e->compose_from + e->compose_n : hi;
+    // (a new one: an undo group of its own)
+    if (!over && e->history != NULL) e->history->open = 0u;
+    kui__input_replace(ui, e, from, to, text, KUI__EDIT_COMPOSE);
+    const kvg_u32 m = kui__utf8_count(text);
+    const kvg_u32 c = ui->compose_carets[i] < m ? ui->compose_carets[i] : m;
+    e->compose_from = from;
+    e->compose_n = m;
+    e->composing = !ui->compose_commits[i] && m > 0u;
+    e->caret = e->anchor = from + (e->composing ? c : m);
+    if (ui->compose_commits[i] && e->history != NULL) e->history->open = 0u;
+}
+
 // an input's event: the caret placed (press, drag), words and all (an
 // input) or a paragraph (a textarea) selected (two clicks, three), a
 // textarea scrolled, and keys: text typed, deleted, moved over (Up and Down
@@ -7895,6 +7948,7 @@ static void kui__input_event(kui * const ui, kui__element * const e, const layz_
     const kvg_bool multiline = kui__multiline(ui, e);
     if (e->caret > n) e->caret = n;
     if (e->anchor > n) e->anchor = n;
+    if (event->kind == layz_event_press || (event->kind == layz_event_key && event->key != KUI_KEY_COMPOSE)) e->composing = kvg_false;
     switch (event->kind)
     {
         case layz_event_press:
@@ -7959,6 +8013,11 @@ static void kui__input_event(kui * const ui, kui__element * const e, const layz_
     const char * const text = e->text != NULL ? e->text : "";
     e->blink = 0.0f;
     e->reveal = kvg_true;
+    if (event->key == KUI_KEY_COMPOSE)
+    {
+        kui__input_compose(ui, e, event->codepoint, lo, hi, n);
+        return;
+    }
     if (event->codepoint >= 32u && event->codepoint != 127u && !command)
     {
         char utf8[5] = { 0 };
@@ -8457,6 +8516,54 @@ static kvg_bool kui__input_focused(const kui * const ui)
     return kvg_false;
 }
 
+KUI_EXPORT kvg_bool kui_text_focused(const kui * const ui) { return ui != NULL && kui__input_focused(ui); }
+
+// (kui_compose's texts gone, their keys given)
+static void kui__composes_clear(kui * const ui)
+{
+    for (kvg_u32 i = 0; i < ui->composes_n; i++) kui__free(ui, ui->composes[i]), ui->composes[i] = NULL;
+    ui->composes_n = 0u;
+}
+
+KUI_EXPORT kvg_bool kui_compose(kui * const ui, const char * const text, const kvg_u32 caret, const kvg_bool commit, layz_key * const out)
+{
+    if (ui == NULL || out == NULL || ui->composes_n >= 8u) return kvg_false;
+    const char * const t = text != NULL ? text : "";
+    char * const copy = kui__strndup(ui, t, KVG_STRLEN(t));
+    if (copy == NULL) return kvg_false;
+    const kvg_u32 i = ui->composes_n++;
+    ui->composes[i] = copy;
+    ui->compose_carets[i] = caret;
+    ui->compose_commits[i] = commit;
+    *out = (layz_key){ .key = KUI_KEY_COMPOSE, .action = layz_key_press, .codepoint = i };
+    return kvg_true;
+}
+
+KUI_EXPORT kvg_bool kui_composing(const kui * const ui)
+{
+    const kui__element * const e = ui != NULL ? kui__focused(ui) : NULL;
+    return e != NULL && kui__editable(ui, e) && e->composing;
+}
+
+KUI_EXPORT kvg_bool kui_caret_rect(kui * const ui, layz_bounds * const out)
+{
+    kui__element * const e = ui != NULL ? kui__focused(ui) : NULL;
+    if (e == NULL || !kui__editable(ui, e) || e->node.vtable != &kui__input_kind) return kvg_false;
+    const kui__caret * const cs = kui__carets(ui, e);
+    if (cs == NULL) return kvg_false;
+    kvg_u32 at = e->composing ? e->compose_from : e->caret;
+    if (at >= e->carets_n) at = e->carets_n - 1u;
+    float tx, ty;
+    kui__input_origin(ui, e, e->node.bounds, &tx, &ty);
+    const kui__line * const line = &e->lines[cs[at].line];
+    // (a pixel root's: scaled and placed as it's shown)
+    const float k = ui->view_w > 0.0f || ui->view_scaled ? ui->view_scale : 1.0f;
+    const float ox = ui->view_w > 0.0f || ui->view_scaled ? ui->view_x : 0.0f, oy = ui->view_w > 0.0f || ui->view_scaled ? ui->view_y : 0.0f;
+    const float x = tx + cs[at].x, y = ty + line->top;
+    *out = (layz_bounds){ { ox + x * k, oy + y * k }, { ox + x * k, oy + (y + line->height) * k } };
+    return kvg_true;
+}
+
 // Control or Super with C (the selection copied) and A (all the texts
 // selected), the focus not in an input
 static void kui__select_keys(kui * const ui, const layz_input * const input)
@@ -8508,7 +8615,7 @@ static void kui__handle_event(layz_node * const node, void * const userdata, con
         case layz_event_release:
         case layz_event_cancel: kui__set_state(e, KUI__ACTIVE, kvg_false); break;
         case layz_event_focus: kui__set_state(e, KUI__FOCUS, kvg_true); break;
-        case layz_event_blur: kui__set_state(e, KUI__FOCUS, kvg_false); break;
+        case layz_event_blur: kui__set_state(e, KUI__FOCUS, kvg_false), e->composing = kvg_false; break;
         case layz_event_drag: kui__set_state(e, KUI__ACTIVE, event->phase != layz_phase_end); break;
         case layz_event_scroll:
             // (the wheel its own: counted, not scrolled)
@@ -9124,14 +9231,15 @@ KUI_EXPORT kui_result kui_update(kui * const ui, const layz_input * const input,
             kui__select_keys(ui, in);
             const kvg_bool typing = in->keys_n > 0u && kui__input_focused(ui);
             for (kvg_u32 k = 0; k < in->keys_n && !typing && ui->pressed_n < 16u; k++)
-                if (in->keys[k].action != layz_key_release) ui->pressed[ui->pressed_n++] = in->keys[k];
+                if (in->keys[k].action != layz_key_release && in->keys[k].key != KUI_KEY_COMPOSE) ui->pressed[ui->pressed_n++] = in->keys[k];
             ui->mods = in->mods;
             kui__element * const focus = in->keys_n > 0u ? kui__focused(ui) : NULL;
             for (kvg_u32 k = 0; k < in->keys_n && ui->keyed_n < 32u; k++)
-                if (in->keys[k].action != layz_key_release)
+                if (in->keys[k].action != layz_key_release && in->keys[k].key != KUI_KEY_COMPOSE)
                     ui->keyed[ui->keyed_n++] = (kui_key_event){ .key = in->keys[k], .focus = focus != NULL ? kui__handle(ui, focus) : 0u, .typing = typing };
             const layz_result lr = layz_update(ui->input, &ui->root->node, in, dt, ui);
             ui->updating = kvg_false;
+            kui__composes_clear(ui);
             while (ui->doomed != NULL)
             {
                 kui__element * const d = ui->doomed;
@@ -9991,6 +10099,19 @@ static void kui__draw_input(kui * const ui, kui__element * const e, const layz_b
     {
         kvg_set_fill_color(kui__faded(s->placeholder_color, o));
         kvg_draw_text(e->placeholder_shaped, x, ty + e->scroll_y * (kui__multiline(ui, e) ? 1.0f : 0.0f), kvg_anchor_top_left, scripz_align_start);
+    }
+    // (what's being composed: underlined)
+    if (cs != NULL && focused && e->composing && e->compose_from + e->compose_n < e->carets_n)
+    {
+        const kvg_u32 lo = e->compose_from, hi = lo + e->compose_n;
+        const float t = e->style.font_size / 14.0f > 1.0f ? e->style.font_size / 14.0f : 1.0f;
+        kvg_set_fill_color(kui__faded(s->color, o));
+        for (kvg_u32 l = cs[lo].line; l <= cs[hi].line; l++)
+        {
+            const kui__line * const line = &e->lines[l];
+            const float x0 = l == cs[lo].line ? cs[lo].x : 0.0f, x1 = l == cs[hi].line ? cs[hi].x : line->end;
+            if (x1 > x0) kvg_draw_rect(tx + x0, ty + line->top + line->height - 1.5f * t, x1 - x0, t);
+        }
     }
     // (the caret: on for half of each second, from the last edit or move)
     if (cs != NULL && focused && e->caret < e->carets_n && e->blink - (float)(int)e->blink < 0.5f)
